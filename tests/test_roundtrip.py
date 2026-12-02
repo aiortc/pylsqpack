@@ -1,3 +1,6 @@
+import sys
+import sysconfig
+import threading
 from unittest import TestCase
 
 from pylsqpack import Decoder, Encoder, FieldSectionTooLarge, StreamBlocked
@@ -226,3 +229,70 @@ class RoundtripTest(TestCase):
         control, headers = decoder.feed_header(stream_id, data)
         self.assertEqual(control, b"\x80")
         self.assertEqual(headers, [(b"one", b"foo"), (b"two", b"bar")])
+
+    def test_freethreaded_gil_disabled(self) -> None:
+        if sysconfig.get_config_var("Py_GIL_DISABLED"):
+            is_gil_enabled = getattr(sys, "_is_gil_enabled", None)
+            self.assertIsNotNone(is_gil_enabled)
+            assert is_gil_enabled is not None
+            self.assertFalse(is_gil_enabled())
+
+    def test_multithreaded_roundtrip(self) -> None:
+        headers = [
+            (b":method", b"GET"),
+            (b":path", b"/index.html"),
+            (b"x-test", b"value"),
+        ]
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(8)
+
+        def worker(tid: int) -> None:
+            try:
+                barrier.wait()
+                enc = Encoder()
+                dec = Decoder(0x1000, 0x10)
+                dec.feed_encoder(enc.apply_settings(0x1000, 0x10))
+                for i in range(100):
+                    stream_headers = headers + [(b"x-iter", str(i).encode())]
+                    ctrl, data = enc.encode(i, stream_headers)
+                    dec.feed_encoder(ctrl)
+                    ack, decoded = dec.feed_header(i, data)
+                    enc.feed_decoder(ack)
+                    self.assertEqual(decoded, stream_headers)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+        # Concurrent calls on shared Encoder / Decoder instances must stay safe.
+        shared_enc = Encoder()
+        shared_dec = Decoder(0x1000, 0x10)
+        shared_barrier = threading.Barrier(4)
+        shared_errors: list[BaseException] = []
+
+        def shared_worker(tid: int) -> None:
+            try:
+                shared_barrier.wait()
+                for i in range(50):
+                    stream_id = tid * 100 + i
+                    ctrl, data = shared_enc.encode(stream_id, headers)
+                    shared_dec.feed_encoder(ctrl)
+                    ack, decoded = shared_dec.feed_header(stream_id, data)
+                    shared_enc.feed_decoder(ack)
+                    self.assertEqual(decoded, headers)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                shared_errors.append(exc)
+
+        shared_threads = [
+            threading.Thread(target=shared_worker, args=(tid,)) for tid in range(4)
+        ]
+        for t in shared_threads:
+            t.start()
+        for t in shared_threads:
+            t.join()
+        self.assertEqual(shared_errors, [])
