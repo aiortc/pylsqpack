@@ -35,6 +35,14 @@
 // setting values (RFC 9000 section 16).
 #define VARINT_MAX ((1ULL << 62) - 1)
 
+#ifdef Py_GIL_DISABLED
+#  define PYLSQPACK_BEGIN_CRITICAL(op) Py_BEGIN_CRITICAL_SECTION(op)
+#  define PYLSQPACK_END_CRITICAL() Py_END_CRITICAL_SECTION()
+#else
+#  define PYLSQPACK_BEGIN_CRITICAL(op) do {
+#  define PYLSQPACK_END_CRITICAL() } while (0)
+#endif
+
 static PyObject *DecompressionFailed;
 static PyObject *DecoderStreamError;
 static PyObject *DecoderType;
@@ -210,10 +218,12 @@ Decoder_init(DecoderObject *self, PyObject *args, PyObject *kwargs)
                                      convert_unsigned, &blocked_streams, convert_unsigned, &max_field_section_size))
         return -1;
 
+    PYLSQPACK_BEGIN_CRITICAL(self);
     self->max_field_section_size = max_field_section_size.value;
     lsqpack_dec_init(&self->dec, NULL, max_table_capacity.value, blocked_streams.value, &header_block_if, 0);
 
     STAILQ_INIT(&self->pending_blocks);
+    PYLSQPACK_END_CRITICAL();
 
     return 0;
 }
@@ -245,18 +255,11 @@ PyDoc_STRVAR(Decoder_cancel_stream__doc__,
     ":param stream_id: the ID of the stream\n");
 
 static PyObject*
-Decoder_cancel_stream(DecoderObject *self, PyObject *args, PyObject *kwargs)
+Decoder_cancel_stream_locked(DecoderObject *self, uint64_t stream_id)
 {
-    char *kwlist[] = {"stream_id", NULL};
-    struct unsigned_arg stream_id_arg = {.name = "stream_id", .max = VARINT_MAX, .max_text = "2**62 - 1"};
-    uint64_t stream_id;
     ssize_t dec_len;
     struct header_block *hblock;
     int found = 0;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&", kwlist, convert_unsigned, &stream_id_arg))
-        return NULL;
-    stream_id = stream_id_arg.value;
 
     // find the header block for the stream
     STAILQ_FOREACH(hblock, &self->pending_blocks, entries) {
@@ -282,6 +285,22 @@ Decoder_cancel_stream(DecoderObject *self, PyObject *args, PyObject *kwargs)
     return PyBytes_FromStringAndSize((const char*)self->dec_buf, dec_len);
 }
 
+static PyObject*
+Decoder_cancel_stream(DecoderObject *self, PyObject *args, PyObject *kwargs)
+{
+    char *kwlist[] = {"stream_id", NULL};
+    struct unsigned_arg stream_id_arg = {.name = "stream_id", .max = VARINT_MAX, .max_text = "2**62 - 1"};
+    PyObject *res;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&", kwlist, convert_unsigned, &stream_id_arg))
+        return NULL;
+
+    PYLSQPACK_BEGIN_CRITICAL(self);
+    res = Decoder_cancel_stream_locked(self, stream_id_arg.value);
+    PYLSQPACK_END_CRITICAL();
+    return res;
+}
+
 PyDoc_STRVAR(Decoder_feed_encoder__doc__,
     "feed_encoder(data: bytes) -> list[int]\n\n"
     "Feed data from the encoder stream.\n\n"
@@ -291,16 +310,10 @@ PyDoc_STRVAR(Decoder_feed_encoder__doc__,
     ":raises EncoderStreamError: if the data cannot be processed\n");
 
 static PyObject*
-Decoder_feed_encoder(DecoderObject *self, PyObject *args, PyObject *kwargs)
+Decoder_feed_encoder_locked(DecoderObject *self, const unsigned char *data, Py_ssize_t data_len)
 {
-    char *kwlist[] = {"data", NULL};
-    const unsigned char *data;
-    Py_ssize_t data_len;
     PyObject *list, *value;
     struct header_block *hblock;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y#", kwlist, &data, &data_len))
-        return NULL;
 
     if (lsqpack_dec_enc_in(&self->dec, data, data_len) < 0) {
         PyErr_SetString(EncoderStreamError, "lsqpack_dec_enc_in failed");
@@ -318,6 +331,23 @@ Decoder_feed_encoder(DecoderObject *self, PyObject *args, PyObject *kwargs)
     return list;
 }
 
+static PyObject*
+Decoder_feed_encoder(DecoderObject *self, PyObject *args, PyObject *kwargs)
+{
+    char *kwlist[] = {"data", NULL};
+    const unsigned char *data;
+    Py_ssize_t data_len;
+    PyObject *res;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y#", kwlist, &data, &data_len))
+        return NULL;
+
+    PYLSQPACK_BEGIN_CRITICAL(self);
+    res = Decoder_feed_encoder_locked(self, data, data_len);
+    PYLSQPACK_END_CRITICAL();
+    return res;
+}
+
 PyDoc_STRVAR(Decoder_feed_header__doc__,
     "feed_header(stream_id: int, data: bytes) -> tuple[bytes, list[tuple[bytes, bytes]]]\n\n"
     "Decode a header block and return control data and headers.\n\n"
@@ -328,21 +358,12 @@ PyDoc_STRVAR(Decoder_feed_header__doc__,
     ":raises FieldSectionTooLarge: if the decoded headers exceed the maximum field section size\n");
 
 static PyObject*
-Decoder_feed_header(DecoderObject *self, PyObject *args, PyObject *kwargs)
+Decoder_feed_header_locked(DecoderObject *self, uint64_t stream_id, const unsigned char *data, Py_ssize_t data_len)
 {
-    char *kwlist[] = {"stream_id", "data", NULL};
-    struct unsigned_arg stream_id_arg = {.name = "stream_id", .max = VARINT_MAX, .max_text = "2**62 - 1"};
-    uint64_t stream_id;
-    const unsigned char *data;
-    Py_ssize_t data_len;
     PyObject *control, *tuple;
     size_t dec_len = DEC_BUF_SZ;
     enum lsqpack_read_header_status status;
     struct header_block *hblock;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&y#", kwlist, convert_unsigned, &stream_id_arg, &data, &data_len))
-        return NULL;
-    stream_id = stream_id_arg.value;
 
     // check there is no header block for the stream
     STAILQ_FOREACH(hblock, &self->pending_blocks, entries) {
@@ -387,6 +408,24 @@ Decoder_feed_header(DecoderObject *self, PyObject *args, PyObject *kwargs)
     return tuple;
 }
 
+static PyObject*
+Decoder_feed_header(DecoderObject *self, PyObject *args, PyObject *kwargs)
+{
+    char *kwlist[] = {"stream_id", "data", NULL};
+    struct unsigned_arg stream_id_arg = {.name = "stream_id", .max = VARINT_MAX, .max_text = "2**62 - 1"};
+    const unsigned char *data;
+    Py_ssize_t data_len;
+    PyObject *res;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&y#", kwlist, convert_unsigned, &stream_id_arg, &data, &data_len))
+        return NULL;
+
+    PYLSQPACK_BEGIN_CRITICAL(self);
+    res = Decoder_feed_header_locked(self, stream_id_arg.value, data, data_len);
+    PYLSQPACK_END_CRITICAL();
+    return res;
+}
+
 PyDoc_STRVAR(Decoder_resume_header__doc__,
     "resume_header(stream_id: int) -> tuple[bytes, list[tuple[bytes, bytes]]]\n\n"
     "Continue decoding a header block and return control data and headers.\n\n"
@@ -398,20 +437,13 @@ PyDoc_STRVAR(Decoder_resume_header__doc__,
     ":raises FieldSectionTooLarge: if the decoded headers exceed the maximum field section size\n");
 
 static PyObject*
-Decoder_resume_header(DecoderObject *self, PyObject *args, PyObject *kwargs)
+Decoder_resume_header_locked(DecoderObject *self, uint64_t stream_id)
 {
-    char *kwlist[] = {"stream_id", NULL};
-    struct unsigned_arg stream_id_arg = {.name = "stream_id", .max = VARINT_MAX, .max_text = "2**62 - 1"};
-    uint64_t stream_id;
     PyObject *control, *tuple;
     size_t dec_len = DEC_BUF_SZ;
     enum lsqpack_read_header_status status;
     struct header_block *hblock;
     int found = 0;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&", kwlist, convert_unsigned, &stream_id_arg))
-        return NULL;
-    stream_id = stream_id_arg.value;
 
     // find the header block for the stream
     STAILQ_FOREACH(hblock, &self->pending_blocks, entries) {
@@ -460,6 +492,22 @@ Decoder_resume_header(DecoderObject *self, PyObject *args, PyObject *kwargs)
     header_block_free(hblock);
 
     return tuple;
+}
+
+static PyObject*
+Decoder_resume_header(DecoderObject *self, PyObject *args, PyObject *kwargs)
+{
+    char *kwlist[] = {"stream_id", NULL};
+    struct unsigned_arg stream_id_arg = {.name = "stream_id", .max = VARINT_MAX, .max_text = "2**62 - 1"};
+    PyObject *res;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&", kwlist, convert_unsigned, &stream_id_arg))
+        return NULL;
+
+    PYLSQPACK_BEGIN_CRITICAL(self);
+    res = Decoder_resume_header_locked(self, stream_id_arg.value);
+    PYLSQPACK_END_CRITICAL();
+    return res;
 }
 
 static PyMethodDef Decoder_methods[] = {
@@ -542,7 +590,9 @@ Encoder_init(EncoderObject *self, PyObject *args, PyObject *kwargs)
 
     // Initialise first, so that the encoder can be cleaned up even if the
     // arguments are refused.
+    PYLSQPACK_BEGIN_CRITICAL(self);
     lsqpack_enc_preinit(&self->enc, NULL);
+    PYLSQPACK_END_CRITICAL();
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "", kwlist))
         return -1;
@@ -573,25 +623,10 @@ PyDoc_STRVAR(Encoder_apply_settings__doc__,
     ":param blocked_streams: the maximum number of streams that could be blocked\n");
 
 static PyObject*
-Encoder_apply_settings(EncoderObject *self, PyObject *args, PyObject *kwargs)
+Encoder_apply_settings_locked(EncoderObject *self, unsigned max_table_size, unsigned dyn_table_size, unsigned max_risked_streams)
 {
-    char *kwlist[] = {"max_table_capacity", "blocked_streams", NULL};
-    struct unsigned_arg max_table_capacity = {.name = "max_table_capacity", .max = VARINT_MAX, .max_text = "2**62 - 1"};
-    struct unsigned_arg blocked_streams = {.name = "blocked_streams", .max = VARINT_MAX, .max_text = "2**62 - 1"};
-    unsigned max_table_size, dyn_table_size, max_risked_streams;
     unsigned char tsu_buf[LSQPACK_LONGEST_SDTC];
     size_t tsu_len = sizeof(tsu_buf);
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&O&", kwlist, convert_unsigned, &max_table_capacity,
-                                     convert_unsigned, &blocked_streams))
-        return NULL;
-
-    // ls-qpack takes the settings as unsigned ints. Capping the decoder's
-    // maximum only matters once the insert count wraps around, after about
-    // 2**28 insertions.
-    max_table_size = max_table_capacity.value < UINT_MAX ? (unsigned)max_table_capacity.value : UINT_MAX;
-    max_risked_streams = blocked_streams.value < UINT_MAX ? (unsigned)blocked_streams.value : UINT_MAX;
-    dyn_table_size = max_table_size < MAX_ENCODER_TABLE_CAPACITY ? max_table_size : MAX_ENCODER_TABLE_CAPACITY;
 
     // ls-qpack counts insertions with the decoder's maximum (RFC 9204 section
     // 4.5.1.1), and sizes the encoder's memory from the table it uses.
@@ -604,6 +639,32 @@ Encoder_apply_settings(EncoderObject *self, PyObject *args, PyObject *kwargs)
     return PyBytes_FromStringAndSize((const char*)tsu_buf, tsu_len);
 }
 
+static PyObject*
+Encoder_apply_settings(EncoderObject *self, PyObject *args, PyObject *kwargs)
+{
+    char *kwlist[] = {"max_table_capacity", "blocked_streams", NULL};
+    struct unsigned_arg max_table_capacity = {.name = "max_table_capacity", .max = VARINT_MAX, .max_text = "2**62 - 1"};
+    struct unsigned_arg blocked_streams = {.name = "blocked_streams", .max = VARINT_MAX, .max_text = "2**62 - 1"};
+    unsigned max_table_size, dyn_table_size, max_risked_streams;
+    PyObject *res;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&O&", kwlist, convert_unsigned, &max_table_capacity,
+                                     convert_unsigned, &blocked_streams))
+        return NULL;
+
+    // ls-qpack takes the settings as unsigned ints. Capping the decoder's
+    // maximum only matters once the insert count wraps around, after about
+    // 2**28 insertions.
+    max_table_size = max_table_capacity.value < UINT_MAX ? (unsigned)max_table_capacity.value : UINT_MAX;
+    max_risked_streams = blocked_streams.value < UINT_MAX ? (unsigned)blocked_streams.value : UINT_MAX;
+    dyn_table_size = max_table_size < MAX_ENCODER_TABLE_CAPACITY ? max_table_size : MAX_ENCODER_TABLE_CAPACITY;
+
+    PYLSQPACK_BEGIN_CRITICAL(self);
+    res = Encoder_apply_settings_locked(self, max_table_size, dyn_table_size, max_risked_streams);
+    PYLSQPACK_END_CRITICAL();
+    return res;
+}
+
 PyDoc_STRVAR(Encoder_encode__doc__,
     "encode(stream_id: int, headers: list[tuple[bytes, bytes]]) -> tuple[bytes, bytes]\n\n"
     "Encode a list of headers.\n\n"
@@ -613,60 +674,15 @@ PyDoc_STRVAR(Encoder_encode__doc__,
     ":param headers: a list of header tuples\n");
 
 static PyObject*
-Encoder_encode(EncoderObject *self, PyObject *args, PyObject *kwargs)
+Encoder_encode_locked(EncoderObject *self, uint64_t stream_id, PyObject *snapshot, size_t total_len, size_t xhdr_len)
 {
-    char *kwlist[] = {"stream_id", "headers", NULL};
-    struct unsigned_arg stream_id_arg = {.name = "stream_id", .max = VARINT_MAX, .max_text = "2**62 - 1"};
-    uint64_t stream_id;
     unsigned seqno = 0;
-    PyObject *list, *tuple, *name, *value;
+    PyObject *tuple, *name, *value;
     size_t enc_len, hdr_len, pfx_len;
     size_t enc_off = 0, hdr_off = PREFIX_MAX_SIZE, pfx_off = 0;
     struct lsxpack_header xhdr;
     size_t name_len, value_len;
-    size_t total_len = 0, xhdr_len = 0;
     enum lsqpack_enc_status status;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&O", kwlist, convert_unsigned, &stream_id_arg, &list))
-        return NULL;
-    stream_id = stream_id_arg.value;
-
-    // Validate all the input headers.
-    if (!PyList_Check(list)) {
-        PyErr_SetString(PyExc_ValueError, "headers must be a list");
-        return NULL;
-    }
-
-    for (Py_ssize_t i = 0; i < PyList_Size(list); ++i) {
-        tuple = PyList_GetItem(list, i);
-        if (!PyTuple_Check(tuple) || PyTuple_Size(tuple) != 2) {
-            PyErr_SetString(PyExc_ValueError, "the header must be a two-tuple");
-            return NULL;
-        }
-        name = PyTuple_GetItem(tuple, 0);
-        value = PyTuple_GetItem(tuple, 1);
-        if (!PyBytes_Check(name) || !PyBytes_Check(value)) {
-            PyErr_SetString(PyExc_ValueError, "the header's name and value must be bytes");
-            return NULL;
-        }
-        name_len = PyBytes_Size(name);
-        value_len = PyBytes_Size(value);
-        if (name_len == 0) {
-            PyErr_SetString(PyExc_ValueError, "the header's name must not be empty");
-            return NULL;
-        }
-        if (name_len > LSXPACK_MAX_STRLEN) {
-            PyErr_SetString(PyExc_ValueError, "the header's name is too long");
-            return NULL;
-        }
-        if (value_len > LSXPACK_MAX_STRLEN) {
-            PyErr_SetString(PyExc_ValueError, "the header's value is too long");
-            return NULL;
-        }
-        if (name_len + value_len > xhdr_len)
-            xhdr_len = name_len + value_len;
-        total_len += name_len + value_len + FIELD_OVERHEAD_MAX;
-    }
 
     // Size the buffers so that encoding does not usually need to grow them.
     if (ensure_capacity(&self->xhdr_buf, &self->xhdr_cap, xhdr_len) < 0 ||
@@ -680,8 +696,8 @@ Encoder_encode(EncoderObject *self, PyObject *args, PyObject *kwargs)
         return NULL;
     }
 
-    for (Py_ssize_t i = 0; i < PyList_Size(list); ++i) {
-        tuple = PyList_GetItem(list, i);
+    for (Py_ssize_t i = 0; i < PyTuple_Size(snapshot); ++i) {
+        tuple = PyTuple_GetItem(snapshot, i);
         name = PyTuple_GetItem(tuple, 0);
         value = PyTuple_GetItem(tuple, 1);
         name_len = PyBytes_Size(name);
@@ -741,6 +757,71 @@ Encoder_encode(EncoderObject *self, PyObject *args, PyObject *kwargs)
     return tuple;
 }
 
+static PyObject*
+Encoder_encode(EncoderObject *self, PyObject *args, PyObject *kwargs)
+{
+    char *kwlist[] = {"stream_id", "headers", NULL};
+    struct unsigned_arg stream_id_arg = {.name = "stream_id", .max = VARINT_MAX, .max_text = "2**62 - 1"};
+    PyObject *list, *snapshot, *tuple, *name, *value, *res;
+    size_t name_len, value_len;
+    size_t total_len = 0, xhdr_len = 0;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&O", kwlist, convert_unsigned, &stream_id_arg, &list))
+        return NULL;
+
+    // Validate all the input headers against an immutable tuple snapshot so
+    // concurrent mutations on `list` in free-threaded builds cannot race.
+    if (!PyList_Check(list)) {
+        PyErr_SetString(PyExc_ValueError, "headers must be a list");
+        return NULL;
+    }
+    snapshot = PyList_AsTuple(list);
+    if (snapshot == NULL)
+        return NULL;
+
+    for (Py_ssize_t i = 0; i < PyTuple_Size(snapshot); ++i) {
+        tuple = PyTuple_GetItem(snapshot, i);
+        if (!PyTuple_Check(tuple) || PyTuple_Size(tuple) != 2) {
+            PyErr_SetString(PyExc_ValueError, "the header must be a two-tuple");
+            Py_DECREF(snapshot);
+            return NULL;
+        }
+        name = PyTuple_GetItem(tuple, 0);
+        value = PyTuple_GetItem(tuple, 1);
+        if (!PyBytes_Check(name) || !PyBytes_Check(value)) {
+            PyErr_SetString(PyExc_ValueError, "the header's name and value must be bytes");
+            Py_DECREF(snapshot);
+            return NULL;
+        }
+        name_len = PyBytes_Size(name);
+        value_len = PyBytes_Size(value);
+        if (name_len == 0) {
+            PyErr_SetString(PyExc_ValueError, "the header's name must not be empty");
+            Py_DECREF(snapshot);
+            return NULL;
+        }
+        if (name_len > LSXPACK_MAX_STRLEN) {
+            PyErr_SetString(PyExc_ValueError, "the header's name is too long");
+            Py_DECREF(snapshot);
+            return NULL;
+        }
+        if (value_len > LSXPACK_MAX_STRLEN) {
+            PyErr_SetString(PyExc_ValueError, "the header's value is too long");
+            Py_DECREF(snapshot);
+            return NULL;
+        }
+        if (name_len + value_len > xhdr_len)
+            xhdr_len = name_len + value_len;
+        total_len += name_len + value_len + FIELD_OVERHEAD_MAX;
+    }
+
+    PYLSQPACK_BEGIN_CRITICAL(self);
+    res = Encoder_encode_locked(self, stream_id_arg.value, snapshot, total_len, xhdr_len);
+    PYLSQPACK_END_CRITICAL();
+    Py_DECREF(snapshot);
+    return res;
+}
+
 PyDoc_STRVAR(Encoder_feed_decoder__doc__,
     "feed_decoder(data: bytes) -> None\n\n"
     "Feed data from the decoder stream.\n\n"
@@ -748,21 +829,31 @@ PyDoc_STRVAR(Encoder_feed_decoder__doc__,
     ":raises DecoderStreamError: if the data cannot be processed\n");
 
 static PyObject*
-Encoder_feed_decoder(EncoderObject *self, PyObject *args, PyObject *kwargs)
+Encoder_feed_decoder_locked(EncoderObject *self, const unsigned char *data, Py_ssize_t data_len)
 {
-    char *kwlist[] = {"data", NULL};
-    const unsigned char *data;
-    Py_ssize_t data_len;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y#", kwlist, &data, &data_len))
-        return NULL;
-
     if (lsqpack_enc_decoder_in(&self->enc, data, data_len) < 0) {
         PyErr_SetString(DecoderStreamError, "lsqpack_enc_decoder_in failed");
         return NULL;
     }
 
     Py_RETURN_NONE;
+}
+
+static PyObject*
+Encoder_feed_decoder(EncoderObject *self, PyObject *args, PyObject *kwargs)
+{
+    char *kwlist[] = {"data", NULL};
+    const unsigned char *data;
+    Py_ssize_t data_len;
+    PyObject *res;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y#", kwlist, &data, &data_len))
+        return NULL;
+
+    PYLSQPACK_BEGIN_CRITICAL(self);
+    res = Encoder_feed_decoder_locked(self, data, data_len);
+    PYLSQPACK_END_CRITICAL();
+    return res;
 }
 
 static PyMethodDef Encoder_methods[] = {
@@ -859,6 +950,13 @@ PyInit__binding(void)
     if (EncoderType == NULL)
         return NULL;
     PyModule_AddObject(m, "Encoder", EncoderType);
+
+#ifdef Py_GIL_DISABLED
+    if (PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED) < 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
+#endif
 
     return m;
 }

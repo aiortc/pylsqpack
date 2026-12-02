@@ -57,7 +57,7 @@ jobs:
         shell: bash
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
-          CIBW_SKIP: 'cp3??t-*'
+          CIBW_ENABLE: cpython-freethreading
           CIBW_TEST_COMMAND: python -m unittest discover -s {project}/tests
         run: |
           pip install cibuildwheel
