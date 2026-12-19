@@ -471,5 +471,5 @@ class DecoderTest(TestCase):
                     )
             with self.subTest(method=name, stream_id="0"):
                 with self.assertRaises(TypeError) as type_cm:
-                    call("0")  # type: ignore[arg-type]
+                    call("0")
                 self.assertEqual(str(type_cm.exception), "stream_id must be an int")
