@@ -3,6 +3,13 @@ Changelog
 
 .. currentmodule:: pylsqpack
 
+1.2.0
+-----
+
+* Support free-threaded Python, and provide wheels for Python 3.14t and 3.15t.
+  Importing the extension no longer enables the GIL, and :class:`Encoder` and
+  :class:`Decoder` objects can safely be used from several threads.
+
 1.1.3
 -----
 
