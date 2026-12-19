@@ -475,11 +475,12 @@ Decoder_resume_header_locked(DecoderObject *self, uint64_t stream_id)
         PyErr_Format(StreamBlocked, "stream %llu is blocked", (unsigned long long)stream_id);
         return NULL;
     } else if (status != LQRHS_DONE) {
+        // Raising may suspend the critical section, so unlink the block first.
+        STAILQ_REMOVE(&self->pending_blocks, hblock, header_block, entries);
         if (hblock->field_section_too_large)
             raise_field_section_too_large(self, stream_id);
         else
             PyErr_Format(DecompressionFailed, "lsqpack_dec_header_read for stream %llu failed (%d)", (unsigned long long)stream_id, status);
-        STAILQ_REMOVE(&self->pending_blocks, hblock, header_block, entries);
         header_block_free(hblock);
         return NULL;
     }
