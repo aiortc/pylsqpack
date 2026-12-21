@@ -3,6 +3,11 @@ Changelog
 
 .. currentmodule:: pylsqpack
 
+1.2.1
+-----
+
+* Provide wheels for Linux on riscv64.
+
 1.2.0
 -----
 
